@@ -1,0 +1,248 @@
+"""NEXORA host application (prototype) - SPDX-License-Identifier: Apache-2.0
+
+Dual-mode assistive software:
+  * Computer accessibility: head-tracking cursor, long-blink click, voice commands
+  * Obstacle awareness: camera object detection + ToF distances -> haptic levels
+The glasses talk to this app over USB serial with HMAC-SHA256 signed lines.
+A laptop webcam stands in for the glasses camera while prototyping.
+
+Run:  python nexora_app.py --port COM5 --proto deploy.prototxt --weights mobilenet_ssd.caffemodel
+"""
+import argparse
+import hashlib
+import hmac
+import os
+import threading
+import time
+
+import cv2
+import numpy as np
+import pyautogui
+
+SECRET = os.environ.get("NEXORA_SECRET", "change-me").encode()  # must match firmware
+pyautogui.FAILSAFE = True   # slam the mouse into a screen corner to abort
+pyautogui.PAUSE = 0
+
+
+# ---------- signed protocol: "<payload>|<first 16 hex chars of HMAC-SHA256>" ----------
+def sign(payload: str) -> str:
+    tag = hmac.new(SECRET, payload.encode(), hashlib.sha256).hexdigest()[:16]
+    return f"{payload}|{tag}"
+
+
+def verify(line: str):
+    try:
+        payload, tag = line.strip().rsplit("|", 1)
+    except ValueError:
+        return None
+    good = hmac.new(SECRET, payload.encode(), hashlib.sha256).hexdigest()[:16]
+    return payload if hmac.compare_digest(tag, good) else None
+
+
+class GlassesLink:
+    """Receives ToF distances (mm) and sends haptic levels (0-3) per zone L/C/R."""
+
+    def __init__(self, port):
+        self.dist = {"L": 9999, "C": 9999, "R": 9999}
+        self.ser = None
+        if port:
+            import serial
+            self.ser = serial.Serial(port, 115200, timeout=0.2)
+            threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        while True:
+            line = self.ser.readline().decode(errors="ignore")
+            payload = verify(line) if line else None
+            if payload and payload.startswith("D,"):
+                try:
+                    _, l, c, r = payload.split(",")
+                    self.dist = {"L": int(l), "C": int(c), "R": int(r)}
+                except ValueError:
+                    pass
+
+    def haptic(self, zone, level):
+        if self.ser:
+            self.ser.write((sign(f"V,{zone},{level}") + "\n").encode())
+
+
+# ---------- computer accessibility ----------
+class HeadController:
+    EAR_CLOSED = 0.2           # eye-aspect-ratio below this = eye closed
+    CLICK_HOLD = (0.5, 1.5)    # deliberate closure (seconds) = click; normal blinks ignored
+
+    def __init__(self, gain=6.0, smooth=0.25, dead_zone=0.01):
+        import mediapipe as mp
+        self.mesh = mp.solutions.face_mesh.FaceMesh(max_num_faces=1, refine_landmarks=True)
+        self.sw, self.sh = pyautogui.size()
+        self.gain, self.smooth, self.dead = gain, smooth, dead_zone
+        self.pos = np.array([self.sw / 2, self.sh / 2])
+        self.center = None     # neutral head pose; None = recalibrate on next frame
+        self.paused = False
+        self.closed_since = None
+
+    @staticmethod
+    def _ear(lm, top, bottom, left, right):
+        v = abs(lm[top].y - lm[bottom].y)
+        h = abs(lm[left].x - lm[right].x) or 1e-6
+        return v / h
+
+    def update(self, frame):
+        res = self.mesh.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+        if not res.multi_face_landmarks:
+            return
+        lm = res.multi_face_landmarks[0].landmark
+        nose = np.array([lm[1].x, lm[1].y])
+        if self.center is None:
+            self.center = nose.copy()
+        if self.paused:
+            return
+
+        off = nose - self.center
+        off[np.abs(off) < self.dead] = 0
+        target = np.array([self.sw / 2 + off[0] * self.gain * self.sw,
+                           self.sh / 2 + off[1] * self.gain * self.sh])
+        self.pos += (target - self.pos) * self.smooth
+        x = int(np.clip(self.pos[0], 1, self.sw - 2))
+        y = int(np.clip(self.pos[1], 1, self.sh - 2))
+        pyautogui.moveTo(x, y)
+
+        ear = (self._ear(lm, 159, 145, 33, 133) + self._ear(lm, 386, 374, 362, 263)) / 2
+        now = time.time()
+        if ear < self.EAR_CLOSED:
+            self.closed_since = self.closed_since or now
+        else:
+            if self.closed_since and self.CLICK_HOLD[0] <= now - self.closed_since < self.CLICK_HOLD[1]:
+                pyautogui.click()
+            self.closed_since = None
+
+
+def start_voice(head, state):
+    import speech_recognition as sr
+    rec, mic = sr.Recognizer(), sr.Microphone()
+    with mic:
+        rec.adjust_for_ambient_noise(mic, duration=1)
+
+    def on_audio(r, audio):
+        try:  # sends audio to Google; swap in an offline engine (e.g. Vosk) for privacy
+            text = r.recognize_google(audio).lower().strip()
+        except Exception:
+            return
+        print("voice:", text)
+        if text.startswith("type "):
+            pyautogui.write(text[5:], interval=0.02)
+        elif text in ("pause", "stop"):
+            head.paused = True
+        elif text in ("resume", "start"):
+            head.paused = False
+        elif text in ("recenter", "calibrate"):
+            head.center = None
+        elif text == "click":
+            pyautogui.click()
+        elif text == "double click":
+            pyautogui.doubleClick()
+        elif text == "right click":
+            pyautogui.rightClick()
+        elif text == "scroll up":
+            pyautogui.scroll(400)
+        elif text == "scroll down":
+            pyautogui.scroll(-400)
+        elif text in ("exit", "quit"):
+            state["running"] = False
+
+    return rec.listen_in_background(mic, on_audio, phrase_time_limit=4)
+
+
+# ---------- obstacle awareness ----------
+class ObstacleDetector:
+    """MobileNet-SSD (Caffe) via OpenCV DNN. Swap in any Apache/MIT-licensed detector."""
+    CLASSES = ["background", "aeroplane", "bicycle", "bird", "boat", "bottle", "bus", "car",
+               "cat", "chair", "cow", "diningtable", "dog", "horse", "motorbike", "person",
+               "pottedplant", "sheep", "sofa", "train", "tvmonitor"]
+
+    def __init__(self, proto, weights, conf=0.5):
+        self.net = cv2.dnn.readNetFromCaffe(proto, weights)
+        self.conf = conf
+
+    def zone_levels(self, frame):
+        """Returns {'L','C','R'} -> level 2 if a large object fills that third of the view."""
+        blob = cv2.dnn.blobFromImage(cv2.resize(frame, (300, 300)), 0.007843, (300, 300), 127.5)
+        self.net.setInput(blob)
+        out = self.net.forward()[0, 0]
+        levels = {"L": 0, "C": 0, "R": 0}
+        for d in out:
+            if d[2] < self.conf:
+                continue
+            x1, y1, x2, y2 = d[3:7]
+            cx = (x1 + x2) / 2
+            zone = "L" if cx < 0.33 else "R" if cx > 0.66 else "C"
+            if (x2 - x1) * (y2 - y1) > 0.35:     # big in frame = close
+                levels[zone] = 2
+        return levels
+
+
+def level_from_mm(mm):
+    for limit, level in ((500, 3), (1000, 2), (2000, 1)):
+        if mm < limit:
+            return level
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--camera", type=int, default=0)
+    ap.add_argument("--port", help="serial port of the glasses, e.g. COM5 or /dev/ttyACM0")
+    ap.add_argument("--proto")
+    ap.add_argument("--weights")
+    ap.add_argument("--no-voice", action="store_true")
+    args = ap.parse_args()
+
+    state = {"running": True}
+    link = GlassesLink(args.port)
+    head = HeadController()
+    detector = ObstacleDetector(args.proto, args.weights) if args.proto and args.weights else None
+    stop_voice = None
+    if not args.no_voice:
+        try:
+            stop_voice = start_voice(head, state)
+        except Exception as e:
+            print("Voice disabled:", e)
+
+    cap = cv2.VideoCapture(args.camera)
+    vision = {"L": 0, "C": 0, "R": 0}
+    frame_no, last_tx = 0, 0.0
+    while state["running"]:
+        ok, frame = cap.read()
+        if not ok:
+            break
+        frame = cv2.flip(frame, 1)          # mirror so head-right = cursor-right
+        head.update(frame)
+
+        frame_no += 1
+        if detector and frame_no % 3 == 0:  # detect every 3rd frame to save CPU
+            vision = detector.zone_levels(frame)
+
+        levels = {z: max(level_from_mm(link.dist[z]), vision[z]) for z in "LCR"}
+        if time.time() - last_tx >= 0.1:
+            last_tx = time.time()
+            for z in "LCR":
+                link.haptic(z, levels[z])
+
+        status = f"L{levels['L']} C{levels['C']} R{levels['R']}  {'PAUSED' if head.paused else 'ACTIVE'}"
+        cv2.putText(frame, status, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        cv2.imshow("NEXORA  (q = quit, c = recenter)", frame)
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("q"):
+            break
+        if key == ord("c"):
+            head.center = None
+
+    cap.release()
+    cv2.destroyAllWindows()
+    if stop_voice:
+        stop_voice(wait_for_stop=False)
+
+
+if __name__ == "__main__":
+    main()
+
