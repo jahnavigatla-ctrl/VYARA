@@ -1,0 +1,85 @@
+// NEXORA glasses firmware (prototype) - SPDX-License-Identifier: Apache-2.0
+// Board: ESP32-S3, Arduino-ESP32 core 3.x. Library: "VL53L1X" by Pololu.
+// Three ToF sensors (Left/Center/Right) -> signed distance lines to the PC app,
+// and three vibration motors driven by BOTH the local distance and host commands,
+// so obstacle alerts still work if the PC app stops.
+#include <Wire.h>
+#include <VL53L1X.h>
+#include "mbedtls/md.h"
+
+const uint8_t XSHUT[3] = {4, 5, 6};     // L, C, R sensor reset pins
+const uint8_t MOTOR[3] = {10, 11, 12};  // L, C, R vibration motor drivers (PWM)
+const char* SECRET = "change-me";       // must match NEXORA_SECRET; use NVS/eFuse in production
+
+VL53L1X tof[3];
+uint16_t dist[3] = {9999, 9999, 9999};
+uint8_t hostLevel[3] = {0, 0, 0};
+uint32_t lastTx = 0, lastRx = 0;
+
+String tagOf(const String& s) {         // first 8 bytes of HMAC-SHA256, hex (16 chars)
+  uint8_t out[32];
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
+                  (const uint8_t*)SECRET, strlen(SECRET),
+                  (const uint8_t*)s.c_str(), s.length(), out);
+  char hex[17];
+  for (int i = 0; i < 8; i++) sprintf(hex + 2 * i, "%02x", out[i]);
+  return String(hex);
+}
+
+uint8_t levelFor(uint16_t mm) { return mm < 500 ? 3 : mm < 1000 ? 2 : mm < 2000 ? 1 : 0; }
+
+void setup() {
+  Serial.begin(115200);
+  Serial.setTimeout(20);
+  Wire.begin();                         // default I2C pins of the board
+  Wire.setClock(400000);
+  for (int i = 0; i < 3; i++) {
+    pinMode(XSHUT[i], OUTPUT);
+    digitalWrite(XSHUT[i], LOW);        // hold all sensors in reset
+    ledcAttach(MOTOR[i], 200, 8);       // 200 Hz, 8-bit PWM
+  }
+  for (int i = 0; i < 3; i++) {         // bring up one at a time to assign unique addresses
+    pinMode(XSHUT[i], INPUT);
+    delay(10);
+    tof[i].setTimeout(100);
+    if (!tof[i].init()) { Serial.println("ERR,tof" + String(i)); continue; }
+    tof[i].setAddress(0x30 + i);
+    tof[i].setDistanceMode(VL53L1X::Medium);
+    tof[i].setMeasurementTimingBudget(33000);
+    tof[i].startContinuous(50);
+  }
+}
+
+void handleHostLine() {
+  while (Serial.available()) {
+    String line = Serial.readStringUntil('\n');
+    line.trim();
+    int bar = line.lastIndexOf('|');
+    if (bar < 0) continue;
+    String p = line.substring(0, bar);
+    if (tagOf(p) != line.substring(bar + 1)) continue;   // reject unsigned/forged commands
+    if (p.startsWith("V,") && p.length() >= 5) {         // V,<L|C|R>,<0-3>
+      int idx = String("LCR").indexOf(p.charAt(2));
+      if (idx >= 0) { hostLevel[idx] = constrain(p.charAt(4) - '0', 0, 3); lastRx = millis(); }
+    }
+  }
+}
+
+void loop() {
+  handleHostLine();
+  if (millis() - lastRx > 500) for (int i = 0; i < 3; i++) hostLevel[i] = 0;  // host failsafe
+
+  if (millis() - lastTx >= 100) {
+    lastTx = millis();
+    String p = "D";
+    for (int i = 0; i < 3; i++) {
+      uint16_t d = tof[i].read(false);
+      dist[i] = d == 0 ? 9999 : d;
+      p += "," + String(dist[i]);
+      uint8_t level = max(levelFor(dist[i]), hostLevel[i]);
+      ledcWrite(MOTOR[i], level * 85);                   // 0, 85, 170, 255
+    }
+    Serial.println(p + "|" + tagOf(p));
+  }
+}
+
