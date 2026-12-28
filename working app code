@@ -1,0 +1,165 @@
+import type {
+  FaceLandmarker,
+  NormalizedLandmark,
+} from '@mediapipe/tasks-vision'
+
+// Served from our own site. Keep this folder in step with the version of
+// @mediapipe/tasks-vision in package.json.
+const WASM = '/mediapipe/0.10.21/vision_wasm_internal'
+const MODEL = '/models/face_landmarker.task'
+
+const DEG = 180 / Math.PI
+
+/** Landmark indices, ordered left-to-right as the camera sees them. */
+const EYES = [
+  { from: 33, to: 133, iris: 468 },
+  { from: 362, to: 263, iris: 473 },
+]
+
+export interface FaceSample {
+  landmarks: NormalizedLandmark[]
+  /** Inputs for the gaze model. The order must match MIN_SCALE in gaze.ts. */
+  features: number[]
+  /** Degrees. Positive yaw is towards the camera's right, pitch is up. */
+  yaw: number
+  pitch: number
+  /** 0 = both eyes open, 1 = both eyes shut. */
+  closed: number
+}
+
+export class FaceTracker {
+  stream: MediaStream | null = null
+  onLost?: () => void
+  private video: HTMLVideoElement | null = null
+  private lastFrame = -1
+  private static landmarker: Promise<FaceLandmarker> | null = null
+
+  async start() {
+    if (!navigator.mediaDevices?.getUserMedia)
+      throw new DOMException('No camera API', 'NotSupportedError')
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30 },
+        facingMode: 'user',
+      },
+    })
+    try {
+      const video = document.createElement('video')
+      video.muted = true
+      video.playsInline = true
+      video.srcObject = stream
+      await video.play()
+      this.model = await FaceTracker.load()
+      this.video = video
+      this.stream = stream
+      this.lastFrame = -1
+      stream.getVideoTracks()[0]?.addEventListener('ended', () => {
+        if (this.stream === stream) this.onLost?.()
+      })
+    } catch (error) {
+      stream.getTracks().forEach((t) => t.stop())
+      throw error
+    }
+  }
+
+  stop() {
+    const stream = this.stream
+    this.stream = null
+    stream?.getTracks().forEach((t) => t.stop())
+    if (this.video) this.video.srcObject = null
+    this.video = null
+  }
+
+  private model: FaceLandmarker | null = null
+
+  private static load() {
+    FaceTracker.landmarker ??= (async () => {
+      const { FaceLandmarker } = await import('@mediapipe/tasks-vision')
+      const files = {
+        wasmLoaderPath: `${WASM}.js`,
+        wasmBinaryPath: `${WASM}.wasm`,
+      }
+      const create = (delegate: 'GPU' | 'CPU') =>
+        FaceLandmarker.createFromOptions(files, {
+          baseOptions: { modelAssetPath: MODEL, delegate },
+          runningMode: 'VIDEO',
+          numFaces: 1,
+          outputFaceBlendshapes: true,
+          outputFacialTransformationMatrixes: true,
+        })
+      return create('GPU').catch(() => create('CPU'))
+    })()
+    FaceTracker.landmarker.catch(() => {
+      FaceTracker.landmarker = null
+    })
+    return FaceTracker.landmarker
+  }
+
+  /** undefined = no new camera frame yet, null = a frame without a face. */
+  detect(now: number): FaceSample | null | undefined {
+    const { video, model } = this
+    if (!video || !model || video.readyState < 2) return undefined
+    if (video.currentTime === this.lastFrame) return undefined
+    this.lastFrame = video.currentTime
+
+    const result = model.detectForVideo(video, now)
+    const landmarks = result.faceLandmarks[0]
+    const matrix = result.facialTransformationMatrixes[0]?.data
+    if (!landmarks || !matrix) return null
+
+    const shapes: Record<string, number> = {}
+    for (const c of result.faceBlendshapes[0]?.categories ?? [])
+      shapes[c.categoryName] = c.score
+    const s = (name: string) => shapes[name] ?? 0
+
+    // Iris position inside each eye, measured along and across the line
+    // between the eye corners so head tilt cancels out.
+    let eyeX = 0
+    let eyeY = 0
+    for (const eye of EYES) {
+      const px = (i: number) => ({
+        x: landmarks[i].x * video.videoWidth,
+        y: landmarks[i].y * video.videoHeight,
+      })
+      const a = px(eye.from)
+      const b = px(eye.to)
+      const iris = px(eye.iris)
+      const ax = b.x - a.x
+      const ay = b.y - a.y
+      const len2 = ax * ax + ay * ay || 1
+      const ix = iris.x - a.x
+      const iy = iris.y - a.y
+      eyeX += ((ix * ax + iy * ay) / len2 - 0.5) / 2
+      eyeY += (iy * ax - ix * ay) / len2 / 2
+    }
+
+    const lookX =
+      (s('eyeLookOutLeft') +
+        s('eyeLookInRight') -
+        s('eyeLookInLeft') -
+        s('eyeLookOutRight')) /
+      2
+    const lookY =
+      (s('eyeLookDownLeft') +
+        s('eyeLookDownRight') -
+        s('eyeLookUpLeft') -
+        s('eyeLookUpRight')) /
+      2
+
+    // The matrix is column-major; its third column is where the face points.
+    const [fx, fy, fz] = [matrix[8], matrix[9], matrix[10]]
+    const yaw = Math.atan2(fx, fz) * DEG
+    const pitch = Math.atan2(fy, Math.hypot(fx, fz)) * DEG
+    const face = landmarks[168]
+
+    return {
+      landmarks,
+      features: [eyeX, eyeY, lookX, lookY, yaw, pitch, face.x, face.y],
+      yaw,
+      pitch,
+      closed: (s('eyeBlinkLeft') + s('eyeBlinkRight')) / 2,
+    }
+  }
+}
